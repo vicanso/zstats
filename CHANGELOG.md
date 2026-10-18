@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.7.2](https://github.com/vicanso/zstats/compare/v0.6.1..v0.7.2) - 2026-10-18
+
+### ⛰️  Features
+
+- A volume that keeps filling is told again when it is about to run out - ([2fa24cf](https://github.com/vicanso/zstats/commit/2fa24cf5d308f9751be9311d046dd5fe6cf0d286))
+- Per-process cumulative socket bytes on demand, on macOS and Linux - ([e4df5ae](https://github.com/vicanso/zstats/commit/e4df5aee3b91d4556c2a60762a3974c96df0808d))
+
+### 🐛 Bug Fixes
+
+- The network total counted loopback, which was 99% of it - ([9c154ca](https://github.com/vicanso/zstats/commit/9c154cae7f27d26a9e187866d6bcac28dc02936a))
+
+### ⚙️ Miscellaneous Tasks
+
+- Version 0.7.1 - ([269977b](https://github.com/vicanso/zstats/commit/269977b2778f9a394206d79ec0b4492d66be32da))
+- Version 0.7.0 - ([5b4c292](https://github.com/vicanso/zstats/commit/5b4c29294d71cd6cf4529dca804ab1183c6facf2))
+
 ## [0.7.0](https://github.com/vicanso/zstats/compare/v0.6.1..v0.7.0) - 2026-10-01
 
 ### ⛰️  Features

@@ -40,9 +40,14 @@
 //!   persistence; self-limiting bursts never get that far.
 //!
 //! The volume-capacity rule is different in kind: capacity is a slow
-//! state, so it alerts on the upward crossing of the threshold and
-//! re-arms only after dropping [`DISK_REARM_MARGIN`] below — one
-//! notification per episode, no cooldown, per-mount overrides.
+//! state, so it alerts on the upward crossing of a line and re-arms only
+//! after the volume has clearly come back — no cooldown, per-mount
+//! overrides. It has two lines, because "full" and "about to run out"
+//! are different news: a warning when the volume crosses its threshold
+//! (90% used), and a critical when the free space falls below
+//! [`ActiveThresholds::disk_critical_below_bytes`] — half of what the
+//! warning line left, or [`DEFAULT_DISK_FREE_BYTES`], whichever is less.
+//! A volume that fills past both in one step is told once, at critical.
 //!
 //! Memory is the one resource whose "is this a problem" question the
 //! machine answers better than any threshold can, so the kernel's
@@ -193,6 +198,21 @@ const DEFAULT_MEMORY_FRACTION: f64 = 0.25;
 const DEFAULT_MEMORY_BYTES: u64 = 4 << 30;
 
 const DEFAULT_DISK_FRACTION: f32 = 0.90;
+
+/// Free space below which a volume is critical, however large it is: the
+/// absolute half of [`ActiveThresholds::disk_critical_below_bytes`].
+///
+/// A share alone scales the wrong way here too, in the opposite
+/// direction from memory: 5% free is 6.4 GB on a 128 GB disk — genuinely
+/// close to the end — but 100 GB on a 2 TB one, which is nothing to
+/// interrupt anybody for. "About to run out" is a statement about bytes:
+/// it is when writes, swap and an OS update start failing. So the
+/// critical line is the LOWER of the two free-space figures: the share
+/// keeps a small disk from turning critical while it still has a fifth
+/// of itself free, and this keeps a large one quiet until it is really
+/// down to its last few gigabytes. 10 GiB is a judgment call: little
+/// enough to mean it, enough to still act on
+const DEFAULT_DISK_FREE_BYTES: u64 = 10 << 30;
 /// Whole-app defaults sit well above the per-process ones: an app is
 /// allowed to be bigger than any one of its processes, and the point of
 /// this rule is the total that per-process thresholds cannot see
@@ -223,6 +243,12 @@ const DEFAULT_COOLDOWN: Duration = Duration::from_secs(600);
 /// then silence until it drops this far below and crosses again — no
 /// "still full" nagging, no cooldown involved
 const DISK_REARM_MARGIN: f64 = 0.05;
+
+/// The critical tier's hysteresis: it re-arms only once the free space
+/// is back to this multiple of the critical line. A volume hovering at
+/// its last few gigabytes — a cache filling and being trimmed — would
+/// otherwise announce "almost out of space" every time it dipped
+const DISK_CRITICAL_REARM_FACTOR: u64 = 2;
 
 /// The builtin template, compiled in from `templates/`.
 ///
@@ -421,9 +447,18 @@ pub enum AlertDetail {
     },
     Disk {
         used_percent: f64,
+        /// The warning line this volume crossed
         threshold_percent: f64,
         available_bytes: u64,
         total_bytes: u64,
+        /// The critical line, as free space: below this the volume is
+        /// about to run out rather than merely full. Every disk event
+        /// carries it, so a warning can say how far the critical one is;
+        /// [`AlertEvent::severity`] is derived from it (`available_bytes`
+        /// below it is critical). 0 — what an event from before the tier
+        /// existed reads as — means no critical line
+        #[serde(default)]
+        critical_below_bytes: u64,
     },
     Pressure {
         /// The kernel's verdict: 2 = warning, 4 = critical. Not a scale,
@@ -518,6 +553,11 @@ impl AlertEvent {
         match self.detail {
             AlertDetail::Cpu { runaway: true, .. } => Severity::Critical,
             AlertDetail::Pressure { level, .. } if level >= 4 => Severity::Critical,
+            AlertDetail::Disk {
+                available_bytes,
+                critical_below_bytes,
+                ..
+            } if available_bytes < critical_below_bytes => Severity::Critical,
             _ => Severity::Warning,
         }
     }
@@ -549,6 +589,20 @@ impl AlertEvent {
                 *avg_bytes as f64 / f64::from(1 << 30),
                 window_label(*window),
                 *threshold_bytes as f64 / f64::from(1 << 30),
+            ),
+            AlertDetail::Disk {
+                used_percent,
+                available_bytes,
+                total_bytes,
+                critical_below_bytes,
+                ..
+            } if available_bytes < critical_below_bytes => format!(
+                // The free space comes first: a banner truncates, and
+                // "how much is left" is what the reader acts on
+                "{who} is almost out of space — {:.1} GiB free of {:.1} GiB \
+                 ({used_percent:.0}% full)",
+                *available_bytes as f64 / f64::from(1 << 30),
+                *total_bytes as f64 / f64::from(1 << 30),
             ),
             AlertDetail::Disk {
                 used_percent,
@@ -952,8 +1006,13 @@ pub struct ActiveThresholds {
     /// Absolute ceiling on the per-process memory bar, `None` for no
     /// ceiling. See [`DEFAULT_MEMORY_BYTES`]
     pub memory_bytes: Option<u64>,
-    /// Volume used-capacity fractions, override key = mount point
+    /// Volume used-capacity fractions — the warning line — override key =
+    /// mount point
     pub disk: Thresholds<f32>,
+    /// Absolute half of the critical disk line, in bytes of free space;
+    /// `None` for no absolute half. See [`DEFAULT_DISK_FREE_BYTES`], and
+    /// [`Self::disk_critical_below_bytes`] for the line itself
+    pub disk_free_bytes: Option<u64>,
     /// Kernel memory-pressure level at which to start alerting (2 =
     /// warning, 4 = critical); None disables the rule
     pub pressure: Option<u32>,
@@ -968,6 +1027,30 @@ pub struct ActiveThresholds {
 }
 
 impl ActiveThresholds {
+    /// The critical line for a volume of `total_bytes` whose warning line
+    /// is `warning_fraction` used, as FREE bytes: below this it is about
+    /// to run out.
+    ///
+    /// The LOWER of two figures. Half of the free space the warning line
+    /// leaves — at 90% that is 5% free — and [`Self::disk_free_bytes`],
+    /// the absolute floor (see [`DEFAULT_DISK_FREE_BYTES`] for why it
+    /// takes both). It follows the warning line it is given, so a
+    /// per-mount override moves the critical line with it, and the floor
+    /// can only ever make it later, never earlier than that share: a
+    /// raised line is never undercut. 0 means no critical line
+    pub fn disk_critical_below_bytes(&self, warning_fraction: f32, total_bytes: u64) -> u64 {
+        // The line is stored as f32, so 90% arrives as 0.8999999762 and
+        // would put the critical line a few KiB off 5% of the volume.
+        // Thresholds are percentages with at most two decimals: round the
+        // headroom to a hundredth of a point before using it
+        let headroom = ((1.0 - f64::from(warning_fraction)) * 10_000.0).round() / 10_000.0;
+        let share = (total_bytes as f64 * headroom.max(0.0) / 2.0) as u64;
+        match self.disk_free_bytes {
+            Some(floor) => share.min(floor),
+            None => share,
+        }
+    }
+
     /// The effective per-process memory bar for `name`, in BYTES —
     /// `None` when the rule is off for it.
     ///
@@ -1093,6 +1176,13 @@ impl ActiveThresholds {
         for (mount, pct) in &file.disk_overrides {
             disk = disk.with_override(mount.clone(), (*pct > 0.0).then_some(*pct / 100.0));
         }
+        // Like the memory ceiling: a refinement of the disk rule that
+        // cannot outlive it, and 0 removes only the floor
+        let disk_free_default = match (disk_default, file.disk_free) {
+            (None, _) | (Some(_), Some(0)) => None,
+            (Some(_), Some(bytes)) => Some(bytes),
+            (Some(_), None) => Some(DEFAULT_DISK_FREE_BYTES),
+        };
 
         let app_cpu_default = match file.app_cpu {
             Some(p) if p > 0.0 => Some(p),
@@ -1139,6 +1229,7 @@ impl ActiveThresholds {
             memory,
             memory_bytes: mem_bytes_default,
             disk,
+            disk_free_bytes: disk_free_default,
             app_cpu,
             app_memory,
             app_memory_bytes: app_mem_bytes_default,
@@ -1186,6 +1277,13 @@ impl ActiveThresholds {
     }
 }
 
+/// A disk tier, ordered so that "higher than already told" is `>`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DiskTier {
+    Warning,
+    Critical,
+}
+
 /// The alert rule engine: rolling windows, cooldown state, and the
 /// once-a-minute recording gate. Feed it every snapshot via
 /// [`AlertEngine::evaluate`]; thresholds are passed per call so the
@@ -1199,9 +1297,11 @@ pub struct AlertEngine {
     /// 5-minute windows over whole-application totals, keyed by root pid
     apps: Option<ProcessWindows>,
     episodes: EpisodeState,
-    /// Mounts that already fired the disk alert and have not yet dropped
-    /// [`DISK_REARM_MARGIN`] below their threshold
-    disk_disarmed: std::collections::HashSet<String>,
+    /// Per mount, the highest disk tier already told and not yet re-armed
+    /// — the warning re-arms [`DISK_REARM_MARGIN`] under its line, the
+    /// critical once free space is back to [`DISK_CRITICAL_REARM_FACTOR`]
+    /// times its line
+    disk_told: HashMap<String, DiskTier>,
     /// When the current above-normal pressure episode began; None only
     /// once the kernel has reported normal for [`PRESSURE_REARM`]
     pressure_since: Option<Instant>,
@@ -1284,12 +1384,19 @@ impl AlertEngine {
         };
 
         // Disk capacity runs first: it does not depend on process data.
-        // Crossing detection with hysteresis — see DISK_REARM_MARGIN
+        // Two lines, each crossing-based with its own hysteresis (see
+        // DISK_REARM_MARGIN and DISK_CRITICAL_REARM_FACTOR): reaching a
+        // higher tier than already told notifies, so a volume that keeps
+        // filling is told again when it is about to run out, and one that
+        // jumps past both lines at once is told once, at critical
         if let Some(disks) = &snapshot.disks {
-            self.disk_disarmed
-                .retain(|mount| disks.iter().any(|d| d.mount_point == *mount));
+            self.disk_told
+                .retain(|mount, _| disks.iter().any(|d| d.mount_point == *mount));
             for d in disks {
                 let Some(threshold) = active.disk.for_process(&d.mount_point) else {
+                    // Silenced (override 0): forget it, so turning it back
+                    // on later starts from a clean slate
+                    self.disk_told.remove(&d.mount_point);
                     continue;
                 };
                 if d.total_bytes == 0 {
@@ -1297,12 +1404,33 @@ impl AlertEngine {
                 }
                 let used =
                     d.total_bytes.saturating_sub(d.available_bytes) as f64 / d.total_bytes as f64;
-                if self.disk_disarmed.contains(&d.mount_point) {
-                    if used < f64::from(threshold) - DISK_REARM_MARGIN {
-                        self.disk_disarmed.remove(&d.mount_point);
-                    }
+                let critical_below = active.disk_critical_below_bytes(threshold, d.total_bytes);
+
+                // Re-arm first, top tier down: a recovery is silent
+                let mut told = self.disk_told.get(&d.mount_point).copied();
+                if told == Some(DiskTier::Critical)
+                    && d.available_bytes
+                        >= critical_below.saturating_mul(DISK_CRITICAL_REARM_FACTOR)
+                {
+                    // Still past the warning line, or it would have
+                    // re-armed below: that warning has been told already
+                    told = Some(DiskTier::Warning);
+                }
+                if told == Some(DiskTier::Warning)
+                    && used < f64::from(threshold) - DISK_REARM_MARGIN
+                {
+                    told = None;
+                }
+
+                let tier = if d.available_bytes < critical_below {
+                    Some(DiskTier::Critical)
                 } else if used >= f64::from(threshold) {
-                    self.disk_disarmed.insert(d.mount_point.clone());
+                    Some(DiskTier::Warning)
+                } else {
+                    None
+                };
+                if tier > told {
+                    told = tier;
                     evaluation.events.push(AlertEvent {
                         subject: AlertSubject::Volume {
                             mount_point: d.mount_point.clone(),
@@ -1312,10 +1440,15 @@ impl AlertEngine {
                             threshold_percent: f64::from(threshold) * 100.0,
                             available_bytes: d.available_bytes,
                             total_bytes: d.total_bytes,
+                            critical_below_bytes: critical_below,
                         },
                         repeat_after: None,
                     });
                 }
+                match told {
+                    Some(tier) => self.disk_told.insert(d.mount_point.clone(), tier),
+                    None => self.disk_told.remove(&d.mount_point),
+                };
             }
         }
 
@@ -1865,6 +1998,7 @@ mod tests {
             // ceiling would silently change every bar they set
             memory_bytes: None,
             disk: Thresholds::new(None),
+            disk_free_bytes: None,
             app_cpu: Thresholds::new(None),
             app_memory: Thresholds::new(None),
             app_memory_bytes: None,
@@ -2333,6 +2467,7 @@ mod tests {
             memory: Thresholds::new(None),
             memory_bytes: None,
             disk: Thresholds::new(Some(0.90)),
+            disk_free_bytes: None,
             app_cpu: Thresholds::new(None),
             app_memory: Thresholds::new(None),
             app_memory_bytes: None,
@@ -2689,6 +2824,7 @@ mod tests {
             memory: Thresholds::new(None),
             memory_bytes: None,
             disk: Thresholds::new(Some(0.90)),
+            disk_free_bytes: None,
             app_cpu: Thresholds::new(None),
             app_memory: Thresholds::new(None),
             app_memory_bytes: None,
@@ -2727,6 +2863,7 @@ mod tests {
             memory: Thresholds::new(None),
             memory_bytes: None,
             disk: disk_rule,
+            disk_free_bytes: None,
             app_cpu: Thresholds::new(None),
             app_memory: Thresholds::new(None),
             app_memory_bytes: None,
@@ -2743,6 +2880,189 @@ mod tests {
             .events;
         assert_eq!(events.len(), 1);
         assert!(events[0].summary().contains("disk / is 95% full"));
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    fn disk_only(warning: f32, floor: Option<u64>) -> ActiveThresholds {
+        ActiveThresholds {
+            cpu: Thresholds::new(None),
+            memory: Thresholds::new(None),
+            memory_bytes: None,
+            disk: Thresholds::new(Some(warning)),
+            disk_free_bytes: floor,
+            app_cpu: Thresholds::new(None),
+            app_memory: Thresholds::new(None),
+            app_memory_bytes: None,
+            pressure: None,
+            cooldown: Duration::from_secs(600),
+        }
+    }
+
+    #[test]
+    fn a_volume_that_keeps_filling_is_told_again_when_it_is_about_to_run_out() {
+        // 256 GiB at 90%: the warning leaves 25.6 GiB, half is 12.8, the
+        // floor is 10 — the critical line is the lower, 10 GiB free
+        let active = disk_only(0.90, Some(10 * GIB));
+        let mut engine = AlertEngine::new();
+        let base = Instant::now();
+        let mut step = |i: u64, free_gib: u64| {
+            engine
+                .evaluate(
+                    base + Duration::from_secs(2 * i),
+                    &snapshot_disks(vec![disk("/", 256 * GIB, free_gib * GIB)]),
+                    &active,
+                )
+                .events
+        };
+
+        assert!(step(0, 30).is_empty(), "88% used");
+        let warning = step(1, 25);
+        assert_eq!(warning.len(), 1, "the warning line");
+        assert_eq!(warning[0].severity(), Severity::Warning);
+        let AlertDetail::Disk {
+            critical_below_bytes,
+            ..
+        } = warning[0].detail
+        else {
+            panic!("{:?}", warning[0].detail)
+        };
+        assert_eq!(
+            critical_below_bytes,
+            10 * GIB,
+            "a warning says where critical is"
+        );
+        assert!(step(2, 15).is_empty(), "fuller, but not yet critical");
+
+        let critical = step(3, 9);
+        assert_eq!(critical.len(), 1, "the volume kept filling: told again");
+        assert_eq!(critical[0].severity(), Severity::Critical);
+        assert!(
+            critical[0]
+                .summary()
+                .contains("is almost out of space — 9.0 GiB free"),
+            "{}",
+            critical[0].summary()
+        );
+
+        assert!(step(4, 8).is_empty(), "still critical: no nagging");
+        assert!(
+            step(5, 15).is_empty(),
+            "improving inside the episode is silent"
+        );
+        assert!(
+            step(6, 9).is_empty(),
+            "not re-armed: never back to 2x the line"
+        );
+        assert!(
+            step(7, 21).is_empty(),
+            "re-armed at 2x, silently, still past the warning"
+        );
+        assert_eq!(step(8, 9).len(), 1, "a second run-down is news again");
+    }
+
+    #[test]
+    fn a_volume_past_both_lines_at_once_is_told_once_at_critical() {
+        let active = disk_only(0.90, Some(10 * GIB));
+        let mut engine = AlertEngine::new();
+        let base = Instant::now();
+        let mut step = |i: u64, free_gib: u64| {
+            engine
+                .evaluate(
+                    base + Duration::from_secs(2 * i),
+                    &snapshot_disks(vec![disk("/", 256 * GIB, free_gib * GIB)]),
+                    &active,
+                )
+                .events
+        };
+
+        let first = step(0, 5);
+        assert_eq!(
+            first.len(),
+            1,
+            "one notification, not a warning and a critical"
+        );
+        assert_eq!(first[0].severity(), Severity::Critical);
+        // Recovering to the warning zone does not announce the warning it
+        // skipped; leaving the warning zone re-arms it
+        assert!(step(1, 22).is_empty());
+        assert!(step(2, 40).is_empty(), "84% used: below the re-arm margin");
+        let again = step(3, 25);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].severity(), Severity::Warning);
+    }
+
+    #[test]
+    fn the_critical_line_is_the_lower_of_half_the_headroom_and_the_floor() {
+        let floor = Some(10 * GIB);
+        let active = disk_only(0.90, floor);
+        // A small disk: the share is lower — critical at 95%, not at a
+        // floor that would be 84% used on 64 GiB
+        assert_eq!(
+            active.disk_critical_below_bytes(0.90, 128 * GIB),
+            128 * GIB / 20
+        );
+        // A large one: the floor is lower — 2 TiB stays quiet at 95%
+        // (102 GiB free) until it is down to 10 GiB
+        assert_eq!(active.disk_critical_below_bytes(0.90, 2048 * GIB), 10 * GIB);
+        // It follows the warning line it is given: a mount raised to 98%
+        // goes critical at 99% or the floor, whichever is less
+        assert_eq!(active.disk_critical_below_bytes(0.98, 100 * GIB), GIB);
+        assert_eq!(active.disk_critical_below_bytes(0.98, 4096 * GIB), 10 * GIB);
+        // A warning line at 100% leaves nothing to halve
+        assert_eq!(active.disk_critical_below_bytes(1.0, 256 * GIB), 0);
+        // No floor: the share alone
+        let no_floor = disk_only(0.90, None);
+        assert_eq!(
+            no_floor.disk_critical_below_bytes(0.90, 2048 * GIB),
+            2048 * GIB / 20
+        );
+
+        // The config: default floor, 0 removes only the floor, and turning
+        // the disk rule off takes the floor with it
+        let merged = ActiveThresholds::from_config(&AlertsConfig::default());
+        assert_eq!(merged.disk_free_bytes, Some(DEFAULT_DISK_FREE_BYTES));
+        let mut file = AlertsConfig {
+            disk_free: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(ActiveThresholds::from_config(&file).disk_free_bytes, None);
+        file.disk_free = Some(5 * GIB);
+        assert_eq!(
+            ActiveThresholds::from_config(&file).disk_free_bytes,
+            Some(5 * GIB)
+        );
+        file.disk = Some(0.0);
+        assert_eq!(ActiveThresholds::from_config(&file).disk_free_bytes, None);
+    }
+
+    #[test]
+    fn a_disk_event_from_before_the_critical_tier_reads_as_a_warning() {
+        let event = AlertEvent {
+            subject: AlertSubject::Volume {
+                mount_point: "/".into(),
+            },
+            detail: AlertDetail::Disk {
+                used_percent: 99.0,
+                threshold_percent: 90.0,
+                available_bytes: GIB,
+                total_bytes: 256 * GIB,
+                critical_below_bytes: 10 * GIB,
+            },
+            repeat_after: None,
+        };
+        assert_eq!(event.severity(), Severity::Critical);
+        // The same event as an older daemon or history file wrote it
+        let mut json = serde_json::to_value(&event).unwrap();
+        // The detail is internally tagged, so its fields sit right under it
+        let removed = json
+            .pointer_mut("/detail")
+            .and_then(|d| d.as_object_mut())
+            .and_then(|fields| fields.remove("critical_below_bytes"));
+        assert!(removed.is_some(), "test must remove the field: {json}");
+        let old: AlertEvent = serde_json::from_value(json).unwrap();
+        assert_eq!(old.severity(), Severity::Warning, "no line, no critical");
+        assert!(old.summary().contains("is 99% full"));
     }
 
     use crate::snapshot::ProcessGroupSnapshot;
@@ -2780,6 +3100,7 @@ mod tests {
             memory: Thresholds::new(None),
             memory_bytes: None,
             disk: Thresholds::new(None),
+            disk_free_bytes: None,
             app_cpu: cpu,
             app_memory: memory,
             app_memory_bytes: None,
@@ -2997,6 +3318,7 @@ mod tests {
             memory: Thresholds::new(None),
             memory_bytes: None,
             disk: Thresholds::new(None),
+            disk_free_bytes: None,
             app_cpu: Thresholds::new(None),
             app_memory: Thresholds::new(None),
             app_memory_bytes: None,
@@ -3069,6 +3391,7 @@ mod tests {
             memory: Thresholds::new(None),
             memory_bytes: None,
             disk: Thresholds::new(None),
+            disk_free_bytes: None,
             app_cpu: Thresholds::new(None),
             app_memory: Thresholds::new(None),
             app_memory_bytes: None,
@@ -3117,6 +3440,7 @@ mod tests {
             memory: Thresholds::new(None),
             memory_bytes: None,
             disk: Thresholds::new(None),
+            disk_free_bytes: None,
             app_cpu: Thresholds::new(None),
             app_memory: Thresholds::new(None),
             app_memory_bytes: None,
@@ -3174,6 +3498,7 @@ mod tests {
             memory: Thresholds::new(None),
             memory_bytes: None,
             disk: Thresholds::new(None),
+            disk_free_bytes: None,
             app_cpu: Thresholds::new(None),
             app_memory: Thresholds::new(None),
             app_memory_bytes: None,
@@ -3220,6 +3545,7 @@ mod tests {
             memory: Thresholds::new(None),
             memory_bytes: None,
             disk: Thresholds::new(None),
+            disk_free_bytes: None,
             app_cpu: Thresholds::new(None),
             app_memory: Thresholds::new(None),
             app_memory_bytes: None,
@@ -3252,6 +3578,7 @@ mod tests {
             memory: Thresholds::new(None),
             memory_bytes: None,
             disk: Thresholds::new(None),
+            disk_free_bytes: None,
             app_cpu: Thresholds::new(None),
             app_memory: Thresholds::new(None),
             app_memory_bytes: None,
@@ -3280,6 +3607,7 @@ mod tests {
             memory: Thresholds::new(None),
             memory_bytes: None,
             disk: Thresholds::new(None),
+            disk_free_bytes: None,
             app_cpu: Thresholds::new(None),
             app_memory: Thresholds::new(None),
             app_memory_bytes: None,
@@ -3428,6 +3756,7 @@ mod tests {
             memory: Thresholds::new(None),
             memory_bytes: None,
             disk: Thresholds::new(None),
+            disk_free_bytes: None,
             app_cpu: Thresholds::new(None),
             app_memory: Thresholds::new(None),
             app_memory_bytes: None,

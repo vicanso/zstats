@@ -173,10 +173,20 @@ app_cpu = 200.0
 app_mem = 40.0
 app_mem_bytes = "8GiB"
 
-# Notification when a volume's used capacity crosses this percentage.
-# Crossing-based, not windowed: fires once, stays silent while the disk
-# remains full, re-arms after dropping 5 points below. 0 disables
+# Notification when a volume's used capacity crosses this percentage —
+# the WARNING line. Crossing-based, not windowed: fires once, stays silent
+# while the disk remains full, re-arms after dropping 5 points below.
+# 0 disables the whole disk rule, the critical tier below included
 disk = 90.0
+# A second, CRITICAL notification when the volume keeps filling and is
+# about to run out: when its free space falls below the LOWER of this and
+# half of what the warning line leaves free (5% at the default 90%). The
+# share alone would call a 2 TB disk critical with 100 GB left; this alone
+# would call a 64 GB one critical at 84% used — the lower of the two means
+# the same thing on both. A volume that fills past both lines at once is
+# told once, at critical; it re-arms once the free space is back to twice
+# the line. 0 removes this floor and leaves the share
+disk_free = "10GiB"
 # System memory-pressure alert, driven by the kernel's own verdict
 # (macOS). Which verdict is worth interrupting for:
 #   "off"       never

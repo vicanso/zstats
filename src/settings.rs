@@ -190,10 +190,25 @@ pub struct AlertsConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub cooldown: Option<std::time::Duration>,
-    /// Volume used-capacity threshold in percent; absent = builtin
-    /// default (90). Fires once per upward crossing, re-arms 5 points
-    /// below. 0 disables
+    /// Volume used-capacity threshold in percent — the WARNING line;
+    /// absent = builtin default (90). Fires once per upward crossing,
+    /// re-arms 5 points below. 0 disables the whole disk rule, critical
+    /// tier included
     pub disk: Option<f32>,
+    /// Absolute free space below which a volume is CRITICAL, in bytes;
+    /// absent = builtin default (10 GiB), 0 = no absolute floor.
+    ///
+    /// The critical line is the LOWER of this and half the free space the
+    /// warning line leaves (5% free at the default 90%): the share keeps
+    /// a small disk from going critical while a fifth of it is free, this
+    /// keeps a large one quiet until it is really down to its last
+    /// gigabytes. Re-arms once the free space is back to twice the line
+    #[serde(
+        default,
+        with = "crate::config::option_size_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub disk_free: Option<u64>,
     /// Which kernel memory-pressure verdict starts alerting (macOS);
     /// absent = warning. The levels are the kernel's own — the only
     /// choice is which one is worth interrupting for
@@ -248,7 +263,7 @@ collect-processes, collect-disks, collect-networks, collect-temperatures, \
 collect-battery, collect-gpu, collect-drives, process-disk-io, \
 process-groups, dedupe-disks, per-core-cpu, alert-cpu, alert-mem, \
 alert-mem-bytes, alert-app-cpu, alert-app-mem, alert-app-mem-bytes, \
-alert-disk, alert-pressure, \
+alert-disk, alert-disk-free, alert-pressure, \
 alert-cooldown, alert-template";
 
 fn parse<T: std::str::FromStr>(key: &str, value: &str) -> Result<T, String> {
@@ -403,6 +418,16 @@ pub fn apply_add(config: &mut FileConfig, key: &str, value: &str) -> Result<Stri
                 crate::config::format_size(bytes)
             ));
         }
+        "alert-disk-free" => {
+            let bytes = crate::config::parse_size(value)
+                .map_err(|e| format!("invalid value for {key}: {e}"))?;
+            config.alerts.disk_free = Some(bytes);
+            return Ok(format!(
+                "{key} = {} (0 removes the floor; a volume is critical below the \
+                 lower of this and half the free space alert-disk leaves)",
+                crate::config::format_size(bytes)
+            ));
+        }
         "alert-disk" => {
             if let Some((mount, pct)) = value.split_once('=') {
                 let mount = mount.trim();
@@ -515,6 +540,7 @@ pub fn apply_remove(
         "alert-app-cpu" => config.alerts.app_cpu = None,
         "alert-app-mem" => config.alerts.app_mem = None,
         "alert-disk" => config.alerts.disk = None,
+        "alert-disk-free" => config.alerts.disk_free = None,
         "alert-cooldown" => config.alerts.cooldown = None,
         "alert-pressure" => config.alerts.pressure = None,
         "alert-template" => config.alerts.template = None,
@@ -755,6 +781,27 @@ detach = true
 
         apply_remove(&mut config, "alert-mem-bytes", None).expect("remove");
         assert_eq!(config.alerts.mem_bytes, None);
+    }
+
+    #[test]
+    fn alert_disk_free_takes_human_sizes_and_round_trips() {
+        let mut config = FileConfig::default();
+        let message = apply_add(&mut config, "alert-disk-free", "20GiB").expect("valid");
+        assert!(message.contains("alert-disk-free = 20GiB"), "{message}");
+        assert_eq!(config.alerts.disk_free, Some(20 << 30));
+        settings_apply(&mut config, "alert-disk-free", "0");
+        assert_eq!(config.alerts.disk_free, Some(0), "0 = no floor, not unset");
+        assert!(apply_add(&mut config, "alert-disk-free", "lots").is_err());
+
+        settings_apply(&mut config, "alert-disk-free", "5GiB");
+        let toml = toml::to_string_pretty(&config).expect("serialize");
+        assert!(toml.contains(r#"disk_free = "5GiB""#), "got: {toml}");
+        let back: FileConfig = toml::from_str(&toml).expect("reparse");
+        assert_eq!(back.alerts.disk_free, Some(5 << 30));
+
+        apply_remove(&mut config, "alert-disk-free", None).expect("remove");
+        assert_eq!(config.alerts.disk_free, None);
+        assert!(KNOWN_KEYS.contains("alert-disk-free"));
     }
 
     #[test]

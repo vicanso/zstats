@@ -101,8 +101,13 @@ Config keys for -add (also accepted as key=value). Durations take 500ms /
                               0 disables the rule
   alert-app-mem-bytes <size>  [alerts] absolute ceiling for that rule
                               (default 8GiB; 0 removes it)
-  alert-disk <pct|mount=pct>  [alerts] volume used-capacity crossing alert
-                              (default 90; re-arms 5 pts below; 0 disables)
+  alert-disk <pct|mount=pct>  [alerts] volume used-capacity crossing alert,
+                              the warning line (default 90; re-arms 5 pts
+                              below; 0 disables the rule, critical included)
+  alert-disk-free <size>      [alerts] free space below which a volume is
+                              critical: the lower of this (default 10GiB;
+                              0 removes it) and half of what alert-disk
+                              leaves free; re-arms at twice the line
   alert-pressure <level>      [alerts] kernel memory-pressure alert, macOS:
                               off | warning (default) | critical; alerts only
                               once the level persists (5m / 1m at critical),

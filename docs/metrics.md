@@ -389,13 +389,14 @@ AlertEvent
 |---|---|
 | `cpu` | `avg_percent`, `threshold_percent`, `window`, `runaway` |
 | `memory` | `avg_bytes`, `share_percent`, `threshold_bytes`, `threshold_percent`, `window` |
-| `disk` | `used_percent`, `threshold_percent`, `available_bytes`, `total_bytes` |
+| `disk` | `used_percent`, `threshold_percent`, `available_bytes`, `total_bytes`, `critical_below_bytes` |
 | `pressure` | `level`, `sustained`, `swap_used_bytes`, `swap_total_bytes`, `compressed_bytes`, `top_consumers` |
 
 Derived accessors (not stored, so they cannot disagree with the data):
 
 - `kind()` → `Cpu` \| `Memory` \| `AppCpu` \| `AppMemory` \| `Disk` \| `Pressure`
-- `severity()` → `Warning` \| `Critical` (runaway CPU, or pressure level 4)
+- `severity()` → `Warning` \| `Critical` (runaway CPU, pressure level 4, or a
+  volume whose `available_bytes` fell below its `critical_below_bytes`)
 - `summary()` / `Display` → the default English one-liner
 
 Behaviour the UI should mirror: alerts are **episode-based**. One notification
@@ -425,6 +426,26 @@ is the group root, so a UI can select the app row), individual processes
 otherwise. This is the actionable half of the alert: the level says the machine
 is in trouble, these say what to close. It is not smoothed (memory is a state,
 not a rate) and not configurable — everything above 5% of RAM, capped at 3.
+
+`disk` has two lines of its own instead of a follow-up, because a volume that
+keeps filling is the one case where "still true" is not the news — "about to run
+out" is:
+
+- **warning** when used capacity crosses `alert-disk` (90%), once; it re-arms
+  5 points below;
+- **critical** when the free space falls below `critical_below_bytes`, once;
+  it re-arms when the free space is back to twice that line. The line is the
+  **lower of half the free space the warning leaves** (5% free at 90%) **and
+  `alert-disk-free`** (10 GiB): the share alone would call a 2 TB disk critical
+  with 100 GB left, the floor alone would call a 64 GB one critical at 84% used.
+  On a 460 GiB system disk it lands at 10 GiB free, 97.8% used.
+
+A volume that fills past both lines between two samples is told **once, at
+critical** — never a warning and a critical together — and recovering from
+critical to the warning zone is silent (that warning counts as told). Every
+`disk` event carries `critical_below_bytes`, so a warning can show how far the
+critical line is; an event written before the tier existed reads it as 0 and is
+a warning.
 
 Per-process memory alerts (`memory` on a `Process` subject) answer the earlier,
 narrower question — "is any ONE process enormous" — and their bar is the **lower
@@ -498,7 +519,8 @@ milliseconds.
 total) with `alert-mem-bytes` (4GiB ceiling, whichever is lower),
 `alert-app-cpu` (200%), `alert-app-mem` (40% of total) with
 `alert-app-mem-bytes` (8GiB ceiling, same lower-of-two shape),
-`alert-disk` (90% per volume),
+`alert-disk` (90% per volume, the warning line) with `alert-disk-free` (10GiB
+floor of the critical line, the lower of it and half the warning's headroom),
 `alert-pressure` (`off`/`warning`/`critical`), `alert-cooldown` (600s),
 `alert-template` (the builtin per-app exemption list).
 

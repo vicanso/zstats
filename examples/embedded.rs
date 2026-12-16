@@ -100,7 +100,7 @@ fn main() {
     collect_thread.join().expect("collector thread");
 
     // -------- history: what a chart view reads --------------------------
-    let today = jiff::Zoned::now().date();
+    let today = jiff::ZonedDateTime::now().date();
     let monitor = Monitor::new(&config_dir).expect("monitor");
     let history = monitor.history(today, today).expect("history");
     println!("history for {today}: {} record(s)", history.len());

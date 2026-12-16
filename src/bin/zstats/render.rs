@@ -231,7 +231,7 @@ fn render_with(s: &SystemSnapshot, proc_averages: Option<&ProcAverages>, theme: 
         s.host.arch,
         human_uptime(s.host.uptime_secs),
         s.timestamp
-            .to_zoned(TimeZone::system())
+            .to_zoned_datetime(TimeZone::system())
             .strftime("%Y-%m-%d %H:%M:%S"),
     );
 

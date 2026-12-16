@@ -15,6 +15,7 @@
 //! Local machine collector implementation (based on sysinfo).
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -87,15 +88,15 @@ struct CpuTimeBaseline {
 
 pub struct LocalCollector {
     config: CollectorConfig,
-    system: System,
-    disks: Disks,
-    networks: Networks,
-    components: Components,
+    system: Option<System>,
+    disks: Option<Disks>,
+    networks: Option<Networks>,
+    components: Option<Components>,
     /// Static host identity (uptime is filled in at collect time)
     host: HostInfo,
     // Internal state: the previous sample used for rate calculation
     last_disk_counters: HashMap<String, DiskCounters>,
-    last_net_counters: HashMap<String, NetCounters>,
+    last_net_counters: HashMap<OsString, NetCounters>,
     last_process_disk_counters: HashMap<u32, DiskCounters>,
     /// Per-pid accumulated-cpu-time baselines from the previous process
     /// refresh; replaced wholesale each refresh so exited pids drop with
@@ -149,19 +150,21 @@ pub struct LocalCollector {
 
 impl LocalCollector {
     pub fn new(config: CollectorConfig) -> Self {
-        let mut system = System::new();
-        // Refresh once up front so the first collect has a baseline for CPU usage
-        // and an initial frequency reading.
-        system.refresh_cpu_specifics(CpuRefreshKind::everything());
-        system.refresh_memory();
+        let mut system = System::new().ok();
+        if let Some(system) = &mut system {
+            // Refresh once up front so the first collect has a baseline for CPU usage
+            // and an initial frequency reading.
+            system.refresh_cpu_specifics(CpuRefreshKind::everything());
+            system.refresh_memory();
+        }
 
         let host = HostInfo {
             hostname: System::host_name().unwrap_or_default(),
             os_name: System::name().unwrap_or_default(),
             os_version: System::os_version().unwrap_or_default(),
-            kernel_version: System::kernel_version(),
+            kernel_version: System::kernel_version().ok(),
             arch: std::env::consts::ARCH.to_string(),
-            uptime_secs: System::uptime(),
+            uptime_secs: System::uptime().unwrap_or(0),
             labels: config.labels.clone(),
         };
 
@@ -171,18 +174,21 @@ impl LocalCollector {
         // The initial enumeration includes capacity, so the storage cadence
         // starts satisfied
         let (disks, last_disk_storage_refresh) = if config.collect_disks {
-            (Disks::new_with_refreshed_list(), Some(Instant::now()))
+            match Disks::new_with_refreshed_list() {
+                Ok(disks) => (Some(disks), Some(Instant::now())),
+                Err(_) => (None, None),
+            }
         } else {
-            (Disks::new(), None)
+            (Disks::new().ok(), None)
         };
         let networks = if config.collect_networks {
-            Networks::new_with_refreshed_list()
+            Networks::new_with_refreshed_list().ok()
         } else {
-            Networks::new()
+            Networks::new().ok()
         };
         // Temperatures are refreshed on their own slow cadence; start empty
         // so the first collect that is due performs a real read
-        let components = Components::new();
+        let components = Components::new().ok();
         let config_collect_battery = config.collect_battery;
 
         Self {
@@ -284,16 +290,19 @@ impl LocalCollector {
 
     /// Refresh CPU usage every round; frequency only on its own cadence
     fn refresh_cpu(&mut self) {
+        let Some(system) = &mut self.system else {
+            return;
+        };
         let freq_due = self.config.cpu_frequency_refresh_interval.is_zero()
             || self
                 .last_cpu_frequency_refresh
                 .is_none_or(|t| t.elapsed() >= self.config.cpu_frequency_refresh_interval);
-        let mut kind = CpuRefreshKind::nothing().with_cpu_usage();
+        let mut kind = CpuRefreshKind::nothing().with_usage();
         if freq_due {
             kind = kind.with_frequency();
             self.last_cpu_frequency_refresh = Some(Instant::now());
         }
-        self.system.refresh_cpu_specifics(kind);
+        system.refresh_cpu_specifics(kind);
     }
 
     /// Refresh the process table when due.
@@ -301,7 +310,7 @@ impl LocalCollector {
     /// Returns the elapsed time since the previous process refresh when
     /// processes were refreshed this round (for process disk IO rates).
     fn refresh_process_table(&mut self, refresh_processes: bool) -> Option<Duration> {
-        if !refresh_processes {
+        if !refresh_processes || self.system.is_none() {
             return None;
         }
         let elapsed = self.last_process_refresh.map(|t| t.elapsed());
@@ -338,8 +347,9 @@ impl LocalCollector {
         if self.config.collect_process_disk_io {
             kind = kind.with_disk_usage();
         }
-        self.system
-            .refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+        if let Some(system) = &mut self.system {
+            system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+        }
         self.last_process_refresh = Some(Instant::now());
         self.update_cpu_percents(elapsed);
         elapsed
@@ -367,9 +377,12 @@ impl LocalCollector {
     /// snapshot, and 0.0 is also what sysinfo reported for a first
     /// sample, so downstream behaviour is unchanged).
     fn update_cpu_percents(&mut self, elapsed: Option<Duration>) {
-        let mut percents = HashMap::with_capacity(self.system.processes().len());
-        let mut baselines = HashMap::with_capacity(self.system.processes().len());
-        for p in self.system.processes().values() {
+        let Some(system) = &self.system else {
+            return;
+        };
+        let mut percents = HashMap::with_capacity(system.processes().len());
+        let mut baselines = HashMap::with_capacity(system.processes().len());
+        for p in system.processes().values() {
             let pid = p.pid().as_u32();
             let current = CpuTimeBaseline {
                 cpu_time_ms: p.accumulated_cpu_time(),
@@ -393,10 +406,10 @@ impl LocalCollector {
     }
 
     fn collect_cpu(&self) -> CpuSnapshot {
-        let cpus = self.system.cpus();
+        let cpus = self.system.as_ref().map_or(&[][..], System::cpus);
         // Perf levels average the same sample even when the per-core list
         // is disabled in the snapshot
-        let usages: Vec<f32> = cpus.iter().map(|c| c.cpu_usage()).collect();
+        let usages: Vec<f32> = cpus.iter().map(|c| c.usage()).collect();
         let perf_levels = split_perf_levels(&usages, &self.perf_levels);
         let per_core_usage = if self.config.per_core_cpu {
             usages
@@ -418,10 +431,10 @@ impl LocalCollector {
             .map(|b| b.to_string());
 
         CpuSnapshot {
-            usage_percent: self.system.global_cpu_usage(),
+            usage_percent: self.system.as_ref().map_or(0.0, System::global_cpu_usage),
             per_core_usage,
             logical_cores: cpus.len() as u32,
-            physical_cores: System::physical_core_count().map(|n| n as u32),
+            physical_cores: System::physical_core_count().ok().map(|n| n as u32),
             frequency_mhz,
             per_core_frequency_mhz,
             brand,
@@ -431,10 +444,16 @@ impl LocalCollector {
 
     fn collect_memory(&mut self) -> MemorySnapshot {
         let (compressed_bytes, pressure_level) = memory_pressure();
-        let total_bytes = self.system.total_memory();
-        let used_bytes = self.system.used_memory();
-        let swap_total_bytes = self.system.total_swap();
-        let swap_used_bytes = self.system.used_swap();
+        let (total_bytes, used_bytes, available_bytes, swap_total_bytes, swap_used_bytes) =
+            self.system.as_ref().map_or((0, 0, 0, 0, 0), |s| {
+                (
+                    s.total_memory(),
+                    s.used_memory(),
+                    s.available_memory(),
+                    s.total_swap(),
+                    s.used_swap(),
+                )
+            });
 
         // Swap activity: cumulative sysctl counters diffed against the
         // previous collect, like every other rate here. A few
@@ -455,7 +474,7 @@ impl LocalCollector {
         MemorySnapshot {
             total_bytes,
             used_bytes,
-            available_bytes: self.system.available_memory(),
+            available_bytes,
             swap_total_bytes,
             swap_used_bytes,
             used_percent: ratio_percent(used_bytes, total_bytes),
@@ -542,6 +561,8 @@ impl LocalCollector {
         // Rate diffs span the time since the previous disk refresh
         let elapsed = self.last_disk_io_refresh.map(|t| t.elapsed());
 
+        let disks = self.disks.as_mut()?;
+
         // IO counters are cheap; the capacity query costs ~25x more and
         // barely changes, so it runs on its own, slower cadence
         let storage_due = self
@@ -552,7 +573,7 @@ impl LocalCollector {
             kind = kind.with_storage();
             self.last_disk_storage_refresh = Some(Instant::now());
         }
-        self.disks.refresh_specifics(true, kind);
+        disks.refresh_specifics(true, kind);
         self.last_disk_io_refresh = Some(Instant::now());
 
         // The enumeration above picks up a volume the moment it is mounted, but
@@ -562,7 +583,7 @@ impl LocalCollector {
         // healthy mount of the same device. Pay one capacity read per new mount
         // instead; the volumes already on their own cadence stay untouched
         if !storage_due {
-            for disk in self.disks.list_mut() {
+            for disk in disks.iter_mut() {
                 if is_new_mount(&disk_key(disk), &self.last_disk_counters) {
                     disk.refresh_specifics(DiskRefreshKind::nothing().with_storage());
                 }
@@ -572,7 +593,7 @@ impl LocalCollector {
         let mut snapshots = Vec::new();
         let mut counters = HashMap::new();
 
-        for disk in self.disks.list() {
+        for disk in disks.iter() {
             let key = disk_key(disk);
             let name = disk.name().to_string_lossy().to_string();
             let mount_point = disk.mount_point().to_string_lossy().to_string();
@@ -642,13 +663,15 @@ impl LocalCollector {
         }
         // Rate diffs span the time since the previous network refresh
         let elapsed = self.last_network_refresh.map(|t| t.elapsed());
-        self.networks.refresh(true);
+        let networks = self.networks.as_mut()?;
+        networks.refresh(true);
         self.last_network_refresh = Some(Instant::now());
 
         let mut snapshots = Vec::new();
         let mut counters = HashMap::new();
 
-        for (interface, data) in self.networks.iter() {
+        for (interface, data) in networks.iter() {
+            let interface_name = interface.to_string_lossy().into_owned();
             // Addresses ride the same refresh as the counters (sysinfo
             // reads them on every platform's `refresh`), so this costs no
             // extra system call
@@ -664,7 +687,7 @@ impl LocalCollector {
 
             let snapshot = match (elapsed, self.last_net_counters.get(interface)) {
                 (Some(elapsed), Some(prev)) => NetworkSnapshot {
-                    interface: interface.clone(),
+                    interface: interface_name,
                     is_loopback,
                     received_bytes_per_sec: rate_per_sec(
                         prev.received_bytes,
@@ -698,7 +721,7 @@ impl LocalCollector {
                     )),
                 },
                 _ => NetworkSnapshot {
-                    interface: interface.clone(),
+                    interface: interface_name,
                     is_loopback,
                     received_bytes_per_sec: 0,
                     transmitted_bytes_per_sec: 0,
@@ -730,16 +753,17 @@ impl LocalCollector {
         if !refreshed {
             return self.cached_processes.clone();
         }
+        let system = self.system.as_ref()?;
 
         // Pass 1: rank by cpu/mem only — no string materialization yet
-        let mut keys: Vec<ProcKey> = Vec::with_capacity(self.system.processes().len());
+        let mut keys: Vec<ProcKey> = Vec::with_capacity(system.processes().len());
         let mut disk_counters = if self.config.collect_process_disk_io {
-            HashMap::with_capacity(self.system.processes().len())
+            HashMap::with_capacity(system.processes().len())
         } else {
             HashMap::new()
         };
 
-        for p in self.system.processes().values() {
+        for p in system.processes().values() {
             let pid = p.pid().as_u32();
             keys.push(ProcKey {
                 pid,
@@ -764,7 +788,7 @@ impl LocalCollector {
         // Pass 2: materialize only the selected processes
         let mut selected = Vec::with_capacity(selected_pids.len());
         for pid in selected_pids {
-            let Some(p) = self.system.process(Pid::from(pid as usize)) else {
+            let Some(p) = system.process(Pid::from(pid as usize)) else {
                 continue;
             };
 
@@ -847,9 +871,10 @@ impl LocalCollector {
         if !refreshed {
             return self.cached_process_groups.clone();
         }
+        let system = self.system.as_ref()?;
 
-        let mut table = HashMap::with_capacity(self.system.processes().len());
-        for p in self.system.processes().values() {
+        let mut table = HashMap::with_capacity(system.processes().len());
+        for p in system.processes().values() {
             let pid = p.pid().as_u32();
             // Per-process IO rates were computed for the selected top-N
             // only; the full table diffs its own counters here so a group
@@ -883,7 +908,7 @@ impl LocalCollector {
             aggregate_process_groups(&table, self.config.max_processes)
                 .into_iter()
                 .filter_map(|g| {
-                    let root = self.system.process(Pid::from(g.root_pid as usize))?;
+                    let root = system.process(Pid::from(g.root_pid as usize))?;
                     // Bytes since the previous refresh become a rate only
                     // once there is an interval to divide by
                     let rate = |bytes: Option<u64>| match (bytes, process_elapsed) {
@@ -914,9 +939,10 @@ impl LocalCollector {
     /// The full table size at the last process refresh (the snapshot's
     /// process list is truncated to top-N)
     fn collect_total_processes(&self) -> Option<u32> {
-        self.config
-            .collect_processes
-            .then(|| self.system.processes().len() as u32)
+        if !self.config.collect_processes {
+            return None;
+        }
+        Some(self.system.as_ref()?.processes().len() as u32)
     }
 
     /// Read the main battery on its own cadence, reusing the last
@@ -955,7 +981,7 @@ impl LocalCollector {
     }
 
     fn collect_load(&self) -> LoadSnapshot {
-        let load = System::load_average();
+        let load = System::load_average().unwrap_or_default();
         LoadSnapshot {
             load1: load.one,
             load5: load.five,
@@ -977,10 +1003,9 @@ impl LocalCollector {
             return self.cached_temperatures.clone();
         }
 
-        self.components.refresh(true);
-        let mut sensors: Vec<TemperatureSnapshot> = self
-            .components
-            .list()
+        let components = self.components.as_mut()?;
+        components.refresh(true);
+        let mut sensors: Vec<TemperatureSnapshot> = components
             .iter()
             .filter_map(|c| {
                 let celsius = c.temperature().filter(|t| is_plausible_celsius(*t))?;
@@ -1003,7 +1028,7 @@ impl LocalCollector {
     }
 
     fn collect_host(&mut self) -> HostInfo {
-        self.host.uptime_secs = System::uptime();
+        self.host.uptime_secs = System::uptime().unwrap_or(0);
         self.host.clone()
     }
 }
@@ -1793,15 +1818,25 @@ fn split_perf_levels(per_core: &[f32], levels: &[(String, u32)]) -> Option<Vec<P
 
 impl Collector for LocalCollector {
     fn collect(&mut self) -> Result<SystemSnapshot, CollectError> {
+        if self.system.is_none() {
+            return Err(CollectError::Unsupported {
+                what: "system metrics".into(),
+            });
+        }
         // CPU and memory refresh first (they cost microseconds): the fresh
         // global CPU usage then decides whether the process boost kicks in
         self.refresh_cpu();
-        self.system.refresh_memory();
+        if let Some(system) = &mut self.system {
+            system.refresh_memory();
+        }
 
-        let logical_cores = self.system.cpus().len() as u32;
+        let (logical_cores, global_cpu_usage) = self
+            .system
+            .as_ref()
+            .map_or((0, 0.0), |s| (s.cpus().len() as u32, s.global_cpu_usage()));
         let boost = process_boost_active(
             self.config.process_boost_cpu_cores,
-            self.system.global_cpu_usage(),
+            global_cpu_usage,
             logical_cores,
         );
         let processes_due = self.config.collect_processes

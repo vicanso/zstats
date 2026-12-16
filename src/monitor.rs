@@ -134,7 +134,7 @@ impl Monitor {
             .unwrap_or_default();
 
         if !evaluation.records.is_empty() {
-            let today = jiff::Zoned::now().date();
+            let today = jiff::ZonedDateTime::now().date();
             if let Err(e) = crate::records::append(&self.config_dir, today, &evaluation.records) {
                 tracing::warn!("failed to write metrics history: {e}");
             }

@@ -473,7 +473,7 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTime {
         write!(
             w,
             "{}",
-            jiff::Zoned::now().strftime("%Y-%m-%dT%H:%M:%S%.6f%:z")
+            jiff::ZonedDateTime::now().strftime("%Y-%m-%dT%H:%M:%S%.6f%:z")
         )
     }
 }

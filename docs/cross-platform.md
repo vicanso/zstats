@@ -247,22 +247,19 @@ practice more than macOS.
 Both found while writing up the platform comparison, not during the 0.5.1
 pass. Neither is a defect — they are boundaries a frontend has to know about.
 
-### Load average is the one field whose MEANING differs
+### Load average is unsupported on Windows
 
 macOS reads `getloadavg(3)` and Linux reads `/proc/loadavg`: both are the
 kernel's own figure, and on Linux that famously includes uninterruptible
 (`D`-state) tasks, so IO stalls show up as load. **Windows has no such
-concept.** `sysinfo` emulates it from the PDH counter
-`\System\Cpu Queue Length`, sampled every 5s and exponentially smoothed with
-psutil's factors (0.9200 / 0.9835 / 0.9945 for 1/5/15 min). So the Windows
-number is a *run-queue length*, it excludes anything blocked on IO, and it
-reads **0.0 for all three windows** until the background PDH query has
-initialised and accumulated.
+concept.** Starting with `sysinfo` 0.40, `System::load_average()` removed its
+PDH `\System\Cpu Queue Length` emulation and returns `Err(Error::Unsupported)`
+on Windows, so `LocalCollector` falls back to `LoadAvg::default()` and Windows
+`load` always reads **0.0 / 0.0 / 0.0**.
 
 Nothing in the rules depends on it — the process-refresh boost reads
-`global_cpu_usage()`, not load — so this is a display concern only. But a
-frontend that puts load next to CPU% should not present the Windows value as
-the same quantity, and should not read 0.00/0.00/0.00 as an idle machine.
+`global_cpu_usage()`, not load — so this is a display concern only. A
+frontend on Windows should not read `0.00 / 0.00 / 0.00` as an idle machine.
 
 ### The daemon layer is unix-only, and that costs Windows the alerting
 
@@ -314,6 +311,6 @@ In the order that a wrong answer would matter most:
 5. Whether `collect_temperatures = true` on Windows actually breaks an
    embedded host's COM setup, which would turn item 7's default into a
    requirement.
-6. What the Windows load average actually reads on an idle and on a busy
-   machine — whether the PDH query initialises at all under a detached or
-   service-hosted process, and how long it takes to stop reporting zeros.
+6. Confirm whether `LoadSnapshot` should stay `0.0 / 0.0 / 0.0` or become
+   optional/omitted on Windows now that `sysinfo` 0.40 returns `Unsupported`
+   instead of emulating it.

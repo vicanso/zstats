@@ -593,7 +593,9 @@ fn process_owners(pids: impl Iterator<Item = u32>) -> std::collections::HashMap<
     if pids.is_empty() {
         return Default::default();
     }
-    let mut system = System::new();
+    let Ok(mut system) = System::new() else {
+        return Default::default();
+    };
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&pids),
         false,

@@ -122,7 +122,7 @@ impl AlertSink {
     /// Append records to `<config-dir>/data/<local-date>.jsonl`; the lib
     /// runs the daily retention sweep as part of the append
     fn persist_records(&self, records: &[MetricRecord]) {
-        let today = jiff::Zoned::now().date();
+        let today = jiff::ZonedDateTime::now().date();
         match zstats::records::append(&settings::dir(), today, records) {
             Ok(path) => tracing::debug!(
                 "recorded {} metric line(s) to {}",

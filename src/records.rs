@@ -37,7 +37,7 @@
 //! next append.
 //!
 //! All functions take the date explicitly instead of reading the clock;
-//! callers pass `jiff::Zoned::now().date()` (the local date).
+//! callers pass `jiff::ZonedDateTime::now().date()` (the local date).
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};

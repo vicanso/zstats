@@ -200,21 +200,32 @@ fn lock_collector(collector: &SharedCollector) -> std::sync::MutexGuard<'_, Box<
 }
 
 /// Dispatch to all sinks concurrently, each with its own timeout, isolated
-/// from one another
+/// from one another. The last sink takes the owned snapshot; cloning it
+/// once more and then dropping the original copied the whole sample for nothing.
 async fn dispatch(sinks: &[Arc<dyn MetricSink>], snapshot: SystemSnapshot, timeout: Duration) {
+    let Some((last, earlier)) = sinks.split_last() else {
+        return;
+    };
     let mut handles = Vec::with_capacity(sinks.len());
-    for sink in sinks {
-        let sink = Arc::clone(sink);
-        let snapshot = snapshot.clone();
-        handles.push(tokio::spawn(async move {
-            match tokio::time::timeout(timeout, sink.write(&snapshot)).await {
-                Err(_) => tracing::warn!(sink = sink.name(), "sink write timed out"),
-                Ok(Err(e)) => tracing::warn!(sink = sink.name(), error = %e, "sink write failed"),
-                Ok(Ok(())) => {}
-            }
-        }));
+    for sink in earlier {
+        handles.push(spawn_write(Arc::clone(sink), snapshot.clone(), timeout));
     }
+    handles.push(spawn_write(Arc::clone(last), snapshot, timeout));
     for handle in handles {
         let _ = handle.await;
     }
+}
+
+fn spawn_write(
+    sink: Arc<dyn MetricSink>,
+    snapshot: SystemSnapshot,
+    timeout: Duration,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        match tokio::time::timeout(timeout, sink.write(&snapshot)).await {
+            Err(_) => tracing::warn!(sink = sink.name(), "sink write timed out"),
+            Ok(Err(e)) => tracing::warn!(sink = sink.name(), error = %e, "sink write failed"),
+            Ok(Ok(())) => {}
+        }
+    })
 }

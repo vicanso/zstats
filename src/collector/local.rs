@@ -505,8 +505,11 @@ impl LocalCollector {
         // than a stale cache: the value is an instantaneous gauge, and a
         // ten-second-old "12% busy" presented as current would be a lie
         let gpus = ioreg::gpus().map(|samples| samples.into_iter().map(gpu_snapshot).collect());
-        self.cached_gpus = gpus.clone();
-        gpus
+        cache_if_reused(
+            self.config.gpu_refresh_interval,
+            &mut self.cached_gpus,
+            gpus,
+        )
     }
 
     fn collect_drives(&mut self) -> Option<Vec<DriveSnapshot>> {
@@ -543,8 +546,11 @@ impl LocalCollector {
             })
             .collect::<Vec<_>>();
         self.last_drive_counters = counters;
-        self.cached_drives = Some(snapshots.clone());
-        Some(snapshots)
+        cache_if_reused(
+            self.config.drive_refresh_interval,
+            &mut self.cached_drives,
+            Some(snapshots),
+        )
     }
 
     fn collect_disks(&mut self) -> Option<Vec<DiskSnapshot>> {
@@ -646,8 +652,11 @@ impl LocalCollector {
             snapshots = dedupe_disks_by_name(snapshots);
         }
 
-        self.cached_disks = Some(snapshots.clone());
-        Some(snapshots)
+        cache_if_reused(
+            self.config.disk_io_refresh_interval,
+            &mut self.cached_disks,
+            Some(snapshots),
+        )
     }
 
     fn collect_networks(&mut self) -> Option<Vec<NetworkSnapshot>> {
@@ -737,8 +746,11 @@ impl LocalCollector {
         }
 
         self.last_net_counters = counters;
-        self.cached_networks = Some(snapshots.clone());
-        Some(snapshots)
+        cache_if_reused(
+            self.config.network_refresh_interval,
+            &mut self.cached_networks,
+            Some(snapshots),
+        )
     }
 
     fn collect_processes(
@@ -976,8 +988,11 @@ impl LocalCollector {
                 time_to_full_secs: b.time_to_full().map(|t| t.value as u64),
                 time_to_empty_secs: b.time_to_empty().map(|t| t.value as u64),
             });
-        self.cached_battery = battery.clone();
-        battery
+        cache_if_reused(
+            self.config.battery_refresh_interval,
+            &mut self.cached_battery,
+            battery,
+        )
     }
 
     fn collect_load(&self) -> LoadSnapshot {
@@ -1023,13 +1038,33 @@ impl LocalCollector {
         sensors.sort_by(|a, b| b.celsius.total_cmp(&a.celsius));
 
         self.last_temperature_refresh = Some(Instant::now());
-        self.cached_temperatures = Some(sensors.clone());
-        Some(sensors)
+        cache_if_reused(
+            self.config.temperature_refresh_interval,
+            &mut self.cached_temperatures,
+            Some(sensors),
+        )
     }
 
     fn collect_host(&mut self) -> HostInfo {
         self.host.uptime_secs = System::uptime().unwrap_or(0);
         self.host.clone()
+    }
+}
+
+/// Keep `fresh` for the next collect only when that collect can skip the
+/// refresh. A zero interval is due every time, so the cache would be
+/// overwritten before anything read it — cloning into it is pure waste.
+fn cache_if_reused<T: Clone>(
+    interval: Duration,
+    cache: &mut Option<T>,
+    fresh: Option<T>,
+) -> Option<T> {
+    if interval.is_zero() {
+        *cache = None;
+        fresh
+    } else {
+        *cache = fresh.clone();
+        fresh
     }
 }
 

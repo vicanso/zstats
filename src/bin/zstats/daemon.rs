@@ -99,9 +99,13 @@ struct ServeSink {
 #[async_trait]
 impl MetricSink for ServeSink {
     async fn write(&self, snapshot: &SystemSnapshot) -> Result<(), SinkError> {
+        // History first. A client that subscribes in the gap either receives
+        // this frame live or reads it back from the buffer; a duplicate is
+        // harmless, and send drops the value when nobody is listening.
         self.history.push(snapshot.clone());
-        // No connected clients is not an error
-        let _ = self.live.send(snapshot.clone());
+        if self.live.receiver_count() > 0 {
+            let _ = self.live.send(snapshot.clone());
+        }
         Ok(())
     }
 
